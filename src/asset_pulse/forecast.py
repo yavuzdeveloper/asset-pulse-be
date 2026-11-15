@@ -1,0 +1,220 @@
+
+from pathlib import Path
+
+import joblib
+import pandas as pd
+
+
+ROOT_DIR = Path(__file__).resolve().parents[2]
+DATA_FILE = ROOT_DIR / "data" / "raw" / "gold_daily.csv"
+MODEL_DIR = ROOT_DIR / "models"
+
+FEATURES = [
+    "close",
+    "high",
+    "low",
+    "return_1d",
+    "return_5d",
+    "ma_7",
+    "ma_14",
+    "ma_30",
+    "volatility_7",
+]
+
+METRICS = ["high", "low", "close"]
+
+HISTORY_DAYS = 30
+FORECAST_DAYS = 7
+
+
+def prepare_latest_features():
+    df = pd.read_csv(DATA_FILE)
+
+    for column in ["close", "high", "low"]:
+        df[column] = pd.to_numeric(
+            df[column],
+            errors="coerce",
+        )
+
+    df["date"] = pd.to_datetime(
+        df["date"],
+        errors="coerce",
+    )
+
+    df = (
+        df.dropna(subset=["date", "close", "high", "low"])
+        .sort_values("date")
+        .reset_index(drop=True)
+    )
+
+    df["return_1d"] = df["close"].pct_change()
+    df["return_5d"] = df["close"].pct_change(5)
+
+    df["ma_7"] = df["close"].rolling(7).mean()
+    df["ma_14"] = df["close"].rolling(14).mean()
+    df["ma_30"] = df["close"].rolling(30).mean()
+
+    df["volatility_7"] = (
+        df["return_1d"].rolling(7).std()
+    )
+
+    df = df.dropna(subset=FEATURES).reset_index(drop=True)
+
+    if df.empty:
+        raise ValueError(
+            "Feature hesaplaması için yeterli veri bulunamadı."
+        )
+
+    latest = df.iloc[-1]
+
+    latest_features = (
+        latest[FEATURES]
+        .to_frame()
+        .T
+        .astype("float64")
+    )
+
+    return df, latest_features, latest
+
+
+def get_next_trading_dates(last_date, count):
+    dates = []
+    current_date = pd.Timestamp(last_date).normalize()
+
+    while len(dates) < count:
+        current_date += pd.Timedelta(days=1)
+
+        if current_date.weekday() < 5:
+            dates.append(current_date.strftime("%Y-%m-%d"))
+
+    return dates
+
+
+def predict_random_forest(latest_features, last_close):
+    model_path = MODEL_DIR / "random_forest.joblib"
+
+    if not model_path.exists():
+        return None
+
+    model = joblib.load(model_path)
+
+    model_features = getattr(
+        model,
+        "feature_names_in_",
+        None,
+    )
+
+    if model_features is not None:
+        model_input = latest_features[list(model_features)]
+    else:
+        model_input = latest_features
+
+    predicted_return = float(
+        model.predict(model_input)[0]
+    )
+
+    predicted_price = last_close * (1 + predicted_return)
+
+    return {
+        "close": round(predicted_price, 2)
+    }
+
+
+def generate_forecast():
+    df, latest_features, latest = prepare_latest_features()
+
+    last_close = float(latest["close"])
+    last_date = latest["date"]
+
+    forecast_dates = get_next_trading_dates(
+        last_date,
+        FORECAST_DAYS,
+    )
+
+    # Random Forest yalnızca D+1 için eğitildi.
+    random_forest_prediction = predict_random_forest(
+        latest_features,
+        last_close,
+    )
+
+    forecasts = []
+
+    for horizon in range(1, FORECAST_DAYS + 1):
+        day = {
+            "horizon": horizon,
+            "date": forecast_dates[horizon - 1],
+            "naive": {
+                "high": round(last_close, 2),
+                "low": round(last_close, 2),
+                "close": round(last_close, 2),
+            },
+            "random_forest": (
+                random_forest_prediction
+                if horizon == 1
+                else None
+            ),
+            "xgboost": {},
+        }
+
+        for metric in METRICS:
+            model_path = (
+                MODEL_DIR
+                / f"xgboost_{metric}_d{horizon}.joblib"
+            )
+
+            if not model_path.exists():
+                continue
+
+            model = joblib.load(model_path)
+
+            model_features = getattr(
+                model,
+                "feature_names_in_",
+                None,
+            )
+
+            if model_features is not None:
+                model_input = latest_features[
+                    list(model_features)
+                ]
+            else:
+                model_input = latest_features
+
+            predicted_return = float(
+                model.predict(model_input)[0]
+            )
+
+            predicted_price = last_close * (
+                1 + predicted_return
+            )
+
+            day["xgboost"][metric] = round(
+                predicted_price,
+                2,
+            )
+
+        forecasts.append(day)
+
+    return {
+        "symbol": "XAU",
+        "currency": "USD",
+        "unit": "troy_oz",
+        "status": "experimental",
+        "last_date": last_date.strftime("%Y-%m-%d"),
+        "last_close": round(last_close, 2),
+
+        "historical": [
+            {
+                "date": row.date.strftime("%Y-%m-%d"),
+                "close": round(float(row.close), 2),
+            }
+            for row in df.tail(HISTORY_DAYS).itertuples()
+        ],
+
+        "forecasts": forecasts,
+
+        "warning": (
+            "Experimental forecasts. Predictions are not "
+            "validated as reliable. Not financial advice."
+        ),
+    }
