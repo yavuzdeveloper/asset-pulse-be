@@ -1,4 +1,5 @@
 
+from asset_pulse.data_fetcher import update_gold_history
 from pathlib import Path
 
 import joblib
@@ -23,7 +24,7 @@ FEATURES = [
 
 METRICS = ["high", "low", "close"]
 
-HISTORY_DAYS = 30
+HISTORY_DAYS = 1278
 FORECAST_DAYS = 7
 
 
@@ -121,6 +122,9 @@ def predict_random_forest(latest_features, last_close):
 
 
 def generate_forecast():
+    update_gold_history()
+
+    df, latest_features, latest = prepare_latest_features()
     df, latest_features, latest = prepare_latest_features()
 
     last_close = float(latest["close"])
