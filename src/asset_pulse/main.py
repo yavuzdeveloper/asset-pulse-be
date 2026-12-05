@@ -7,6 +7,8 @@ import httpx
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from asset_pulse.forecast import generate_forecast
+from sqlalchemy import text
+from asset_pulse.db.session import engine
 
 
 app = FastAPI(
@@ -258,4 +260,131 @@ def get_gold_7_day_forecast():
         raise HTTPException(
             status_code=500,
             detail=f"7-day forecast generation failed: {error}"
+        )
+    
+
+# Historical gold prices and saved forecasts
+@app.get("/ml/forecasts/history")
+def get_forecast_history():
+    try:
+        with engine.connect() as connection:
+            price_rows = connection.execute(
+                text("""
+                    SELECT
+                        p.price_date,
+                        p.open,
+                        p.high,
+                        p.low,
+                        p.close
+                    FROM price_history p
+                    JOIN assets a ON a.id = p.asset_id
+                    WHERE a.symbol = 'XAU'
+                    ORDER BY p.price_date ASC
+                """)
+            ).mappings().all()
+
+            forecast_rows = connection.execute(
+                text("""
+                    SELECT
+                        f.target_date,
+                        f.horizon_days,
+                        f.target_metric,
+                        f.predicted_value,
+                        f.generated_at,
+                        mv.model_name,
+                        mv.version
+                    FROM forecasts f
+                    JOIN assets a ON a.id = f.asset_id
+                    JOIN model_versions mv
+                        ON mv.id = f.model_version_id
+                    WHERE a.symbol = 'XAU'
+                    ORDER BY f.generated_at ASC, f.target_date ASC
+                """)
+            ).mappings().all()
+
+            historical_forecast_rows = connection.execute(
+                text("""
+                    SELECT DISTINCT ON (
+                        f.target_date,
+                        f.target_metric
+                    )
+                        f.target_date,
+                        f.horizon_days,
+                        f.target_metric,
+                        f.predicted_value,
+                        f.generated_at,
+                        p.close AS actual_close,
+                        mv.model_name,
+                        mv.version
+                    FROM forecasts f
+                    JOIN assets a ON a.id = f.asset_id
+                    JOIN price_history p
+                        ON p.asset_id = f.asset_id
+                        AND p.price_date = f.target_date
+                    JOIN model_versions mv
+                        ON mv.id = f.model_version_id
+                    WHERE a.symbol = 'XAU'
+                      AND f.target_metric = 'close'
+                      AND f.generated_at::date < f.target_date
+                    ORDER BY
+                        f.target_date,
+                        f.target_metric,
+                        f.generated_at DESC
+                """)
+            ).mappings().all()
+
+        prices = [
+            {
+                "date": row["price_date"].isoformat(),
+                "open": float(row["open"]) if row["open"] is not None else None,
+                "high": float(row["high"]) if row["high"] is not None else None,
+                "low": float(row["low"]) if row["low"] is not None else None,
+                "close": float(row["close"]),
+            }
+            for row in price_rows
+        ]
+
+        forecasts = [
+            {
+                "target_date": row["target_date"].isoformat(),
+                "horizon_days": row["horizon_days"],
+                "target_metric": row["target_metric"],
+                "predicted_value": float(row["predicted_value"]),
+                "generated_at": row["generated_at"].isoformat(),
+                "model_name": row["model_name"],
+                "model_version": row["version"],
+            }
+            for row in forecast_rows
+        ]
+
+        historical_forecasts = [
+            {
+                "target_date": row["target_date"].isoformat(),
+                "horizon_days": row["horizon_days"],
+                "target_metric": row["target_metric"],
+                "predicted_value": float(row["predicted_value"]),
+                "actual_close": float(row["actual_close"]),
+                "generated_at": row["generated_at"].isoformat(),
+                "model_name": row["model_name"],
+                "model_version": row["version"],
+            }
+            for row in historical_forecast_rows
+        ]
+
+        return {
+            "symbol": "XAU",
+            "currency": "USD",
+            "unit": "troy_oz",
+            "prices": prices,
+            "forecasts": forecasts,
+            "historical_forecasts": historical_forecasts,
+            "total_price_records": len(prices),
+            "total_forecast_records": len(forecasts),
+            "total_historical_forecast_records": len(historical_forecasts),
+        }
+
+    except Exception as error:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Could not retrieve forecast history: {error}"
         )

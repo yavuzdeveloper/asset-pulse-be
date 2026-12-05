@@ -35,7 +35,7 @@ features = [
 ]
 
 X = df[features]
-y = df["target"]
+y = df["target_close_d1_return"]
 
 # Chronological train/test split
 split_index = int(len(df) * 0.8)

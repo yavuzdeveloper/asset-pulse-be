@@ -1,9 +1,12 @@
 
-from asset_pulse.data_fetcher import update_gold_history
 from pathlib import Path
 
 import joblib
 import pandas as pd
+from sqlalchemy import text
+
+from asset_pulse.data_fetcher import update_gold_history
+from asset_pulse.db.session import engine
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -63,7 +66,7 @@ def prepare_latest_features():
 
     if df.empty:
         raise ValueError(
-            "Feature hesaplaması için yeterli veri bulunamadı."
+            "Insufficient data for feature calculation."
         )
 
     latest = df.iloc[-1]
@@ -121,10 +124,84 @@ def predict_random_forest(latest_features, last_close):
     }
 
 
+def save_xgboost_forecasts(forecasts):
+    with engine.begin() as connection:
+        asset_id = connection.execute(
+            text("""
+                SELECT id
+                FROM assets
+                WHERE symbol = 'XAU'
+            """)
+        ).scalar_one()
+
+        model_rows = connection.execute(
+            text("""
+                SELECT id, model_name
+                FROM model_versions
+                WHERE asset_id = :asset_id
+                  AND version = 'v1'
+                  AND model_name LIKE 'XGBoost_%'
+            """),
+            {"asset_id": asset_id},
+        ).mappings().all()
+
+        model_versions = {
+            row["model_name"]: row["id"]
+            for row in model_rows
+        }
+
+        saved_count = 0
+
+        for day in forecasts:
+            for metric, predicted_value in day["xgboost"].items():
+                model_name = (
+                    f"XGBoost_{metric}_d{day['horizon']}"
+                )
+
+                model_version_id = model_versions.get(model_name)
+
+                if model_version_id is None:
+                    raise ValueError(
+                        f"Model version not found: {model_name}"
+                    )
+
+                connection.execute(
+                    text("""
+                        INSERT INTO forecasts (
+                            asset_id,
+                            model_version_id,
+                            target_date,
+                            horizon_days,
+                            target_metric,
+                            predicted_value
+                        )
+                        VALUES (
+                            :asset_id,
+                            :model_version_id,
+                            :target_date,
+                            :horizon_days,
+                            :target_metric,
+                            :predicted_value
+                        )
+                    """),
+                    {
+                        "asset_id": asset_id,
+                        "model_version_id": model_version_id,
+                        "target_date": day["date"],
+                        "horizon_days": day["horizon"],
+                        "target_metric": metric,
+                        "predicted_value": predicted_value,
+                    },
+                )
+
+                saved_count += 1
+
+    print(f"{saved_count} forecast records saved.")
+
+
 def generate_forecast():
     update_gold_history()
 
-    df, latest_features, latest = prepare_latest_features()
     df, latest_features, latest = prepare_latest_features()
 
     last_close = float(latest["close"])
@@ -135,7 +212,6 @@ def generate_forecast():
         FORECAST_DAYS,
     )
 
-    # Random Forest yalnızca D+1 için eğitildi.
     random_forest_prediction = predict_random_forest(
         latest_features,
         last_close,
@@ -198,6 +274,8 @@ def generate_forecast():
             )
 
         forecasts.append(day)
+
+    save_xgboost_forecasts(forecasts)
 
     return {
         "symbol": "XAU",

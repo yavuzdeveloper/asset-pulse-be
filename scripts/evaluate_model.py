@@ -24,7 +24,7 @@ features = [
 split_index = int(len(df) * 0.8)
 
 X_test = df[features].iloc[split_index:]
-y_test = df["target"].iloc[split_index:]
+y_test = df["target_close_d1_return"].iloc[split_index:]
 
 model = joblib.load(
     ROOT_DIR / "models/random_forest.joblib"
