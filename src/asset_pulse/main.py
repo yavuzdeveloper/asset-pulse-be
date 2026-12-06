@@ -1,42 +1,128 @@
-import joblib
-import pandas as pd
 import csv
+import logging
+import math
+import os
 from pathlib import Path
 
 import httpx
-from fastapi import FastAPI, HTTPException
+import joblib
+import pandas as pd
+from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from asset_pulse.forecast import generate_forecast
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
-from asset_pulse.db.session import engine
+from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.orm import Session
+
+from asset_pulse.db.session import get_db
+from asset_pulse.forecast import generate_forecast
 
 
+# -------------------------------------------------------------------
+# Logging configuration
+# -------------------------------------------------------------------
+# Keep detailed error information in server logs instead of exposing
+# internal implementation details through API responses.
+logging.basicConfig(
+    level=os.getenv("LOG_LEVEL", "INFO").upper(),
+    format="%(asctime)s - %(name)s - %(levelname)s - %(message)s",
+)
+
+logger = logging.getLogger(__name__)
+
+
+# -------------------------------------------------------------------
+# Application configuration
+# -------------------------------------------------------------------
 app = FastAPI(
     title="AssetPulse API",
     description="Real-time Asset Intelligence Platform",
-    version="1.0.0"
+    version="1.0.0",
 )
 
 
-# Next.js frontend will run on http://localhost:3000, so we allow CORS for that origin.
+# -------------------------------------------------------------------
+# CORS configuration
+# -------------------------------------------------------------------
+# Configure allowed frontend origins through the FRONTEND_ORIGINS
+# environment variable. Multiple origins can be comma-separated.
+# Example: FRONTEND_ORIGINS=http://localhost:3000,https://assetpulse.com
+frontend_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "FRONTEND_ORIGINS",
+        "http://localhost:3000",
+    ).split(",")
+    if origin.strip()
+]
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:3000"],
+    allow_origins=frontend_origins,
     allow_credentials=True,
-    allow_methods=["*"],
+    allow_methods=["GET"],
     allow_headers=["*"],
 )
 
 
+# -------------------------------------------------------------------
+# Global exception handler
+# -------------------------------------------------------------------
+# Catch unexpected server errors, log the full exception internally,
+# and return a generic response to prevent leaking sensitive details.
+@app.exception_handler(Exception)
+async def handle_unexpected_exception(
+    request: Request,
+    exc: Exception,
+):
+    logger.exception(
+        "Unhandled exception while processing %s %s",
+        request.method,
+        request.url.path,
+    )
+
+    return JSONResponse(
+        status_code=500,
+        content={
+            "detail": "An unexpected server error occurred."
+        },
+    )
+
+
+# -------------------------------------------------------------------
+# Shared project paths
+# -------------------------------------------------------------------
+# Resolve paths relative to the project root so the application does
+# not depend on the directory from which the server is started.
+def get_project_root() -> Path:
+    return Path(__file__).resolve().parents[2]
+
+
+def get_gold_data_path() -> Path:
+    return get_project_root() / "data" / "raw" / "gold_daily.csv"
+
+
+def get_model_directory() -> Path:
+    return get_project_root() / "models"
+
+
+# -------------------------------------------------------------------
+# Root endpoint
+# -------------------------------------------------------------------
+# Provide a simple response to confirm that the API is running.
 @app.get("/")
 def home():
     return {
         "message": "Welcome to AssetPulse API",
-        "status": "running"
+        "status": "running",
     }
 
 
+# -------------------------------------------------------------------
 # Metals endpoint
+# -------------------------------------------------------------------
+# NOTE: These are static placeholder values, not live market prices.
+# Replace this endpoint with real provider data before production use.
 @app.get("/metals")
 def get_metals():
     return {
@@ -46,98 +132,164 @@ def get_metals():
                 "name": "Gold",
                 "price": 3985.50,
                 "currency": "USD",
-                "change_percent": 1.25
+                "change_percent": 1.25,
             },
             {
                 "symbol": "XAG",
                 "name": "Silver",
                 "price": 48.75,
                 "currency": "USD",
-                "change_percent": -0.65
-            }
+                "change_percent": -0.65,
+            },
         ]
     }
 
 
-# XAUS API gold and silver spot prices
+# -------------------------------------------------------------------
+# Live metal spot prices
+# -------------------------------------------------------------------
+# Retrieve gold and silver spot prices from the external XAUS API.
+# Provider errors are converted into controlled 502 responses.
 @app.get("/metals/spot")
-def get_metals_spot():
+async def get_metals_spot():
     try:
-        response = httpx.get(
-            "https://xaus.com/api/v1/spot",
-            timeout=10
-        )
-        response.raise_for_status()
+        async with httpx.AsyncClient(timeout=10.0) as client:
+            response = await client.get(
+                "https://xaus.com/api/v1/spot"
+            )
+            response.raise_for_status()
 
         data = response.json()
 
+        gold_price = float(data["spot_usd_oz"])
+        silver_price = float(data["silver_usd_oz"])
+        updated_at = data["updated_at"]
+
+        # Reject invalid numeric values returned by the provider.
+        if not math.isfinite(gold_price) or not math.isfinite(silver_price):
+            raise ValueError("Provider returned a non-finite price.")
+
         return {
             "gold": {
-                "price": data["spot_usd_oz"],
+                "price": gold_price,
                 "currency": "USD",
-                "unit": "troy_oz"
+                "unit": "troy_oz",
             },
             "silver": {
-                "price": data["silver_usd_oz"],
+                "price": silver_price,
                 "currency": "USD",
-                "unit": "troy_oz"
+                "unit": "troy_oz",
             },
-            "updated_at": data["updated_at"]
+            "updated_at": updated_at,
         }
 
-    except (httpx.HTTPError, KeyError, TypeError) as error:
+    except httpx.HTTPError:
+        logger.exception("Metal price provider request failed")
+
         raise HTTPException(
             status_code=502,
-            detail=f"Could not retrieve metal prices: {error}"
+            detail="Metal price provider is currently unavailable.",
+        )
+
+    except (KeyError, TypeError, ValueError):
+        logger.exception("Metal price provider returned invalid data")
+
+        raise HTTPException(
+            status_code=502,
+            detail="Metal price provider returned an invalid response.",
         )
 
 
-# Gold 5 years data
+# -------------------------------------------------------------------
+# Historical gold prices
+# -------------------------------------------------------------------
+# Read historical OHLC data from the raw CSV dataset.
+# Validate the file structure before processing its records.
 @app.get("/metals/gold/history")
 def get_gold_history():
-    project_root = Path(__file__).resolve().parents[2]
-    csv_file = project_root / "data" / "raw" / "gold_daily.csv"
+    csv_file = get_gold_data_path()
 
     if not csv_file.exists():
         raise HTTPException(
             status_code=404,
-            detail="Gold historical data not found"
+            detail="Gold historical data not found.",
         )
 
-    with csv_file.open("r", encoding="utf-8") as file:
-        reader = csv.DictReader(file)
+    required_columns = {"date", "close", "high", "low"}
 
-        prices = [
-            {
-                "date": row["date"],
-                "close": float(row["close"]),
-                "high": float(row["high"]),
-                "low": float(row["low"]),
-            }
-            for row in reader
-        ]
+    try:
+        with csv_file.open("r", encoding="utf-8", newline="") as file:
+            reader = csv.DictReader(file)
 
-    if not prices:
+            # Ensure the CSV contains all columns required by the API.
+            if not reader.fieldnames or not required_columns.issubset(
+                reader.fieldnames
+            ):
+                logger.error("Gold historical CSV has an invalid structure")
+
+                raise HTTPException(
+                    status_code=500,
+                    detail="Historical price data has an invalid format.",
+                )
+
+            prices = []
+
+            for row in reader:
+                close = float(row["close"])
+                high = float(row["high"])
+                low = float(row["low"])
+
+                # Ignore invalid numeric values instead of returning
+                # corrupted price records to the frontend.
+                if not all(
+                    math.isfinite(value)
+                    for value in (close, high, low)
+                ):
+                    continue
+
+                prices.append(
+                    {
+                        "date": row["date"],
+                        "close": close,
+                        "high": high,
+                        "low": low,
+                    }
+                )
+
+        if not prices:
+            raise HTTPException(
+                status_code=404,
+                detail="Gold historical data is empty.",
+            )
+
+        return {
+            "symbol": "XAU",
+            "currency": "USD",
+            "unit": "troy_oz",
+            "prices": prices,
+        }
+
+    except HTTPException:
+        raise
+
+    except (OSError, csv.Error, ValueError, TypeError, KeyError):
+        logger.exception("Failed to read gold historical data")
+
         raise HTTPException(
-            status_code=404,
-            detail="Gold historical data is empty"
+            status_code=500,
+            detail="Could not process historical price data.",
         )
 
-    return {
-        "symbol": "XAU",
-        "currency": "USD",
-        "unit": "troy_oz",
-        "prices": prices
-    }
 
-
-# Experimental ML gold OHLC forecast
+# -------------------------------------------------------------------
+# Experimental next-day gold forecast
+# -------------------------------------------------------------------
+# Generate next-day high, low, and close predictions using the
+# existing XGBoost models and their original training features.
 @app.get("/ml/forecast")
 def get_gold_forecast():
-    project_root = Path(__file__).resolve().parents[2]
-
-    data_path = project_root / "data" / "raw" / "gold_daily.csv"
-    model_dir = project_root / "models"
+    data_path = get_gold_data_path()
+    model_dir = get_model_directory()
 
     model_files = {
         "high": model_dir / "xgboost_high.joblib",
@@ -146,22 +298,42 @@ def get_gold_forecast():
     }
 
     if not data_path.exists():
-        raise HTTPException(status_code=404, detail="Gold data not found")
+        raise HTTPException(
+            status_code=404,
+            detail="Gold historical data not found.",
+        )
 
+    # Check model availability before attempting to load model files.
     for name, path in model_files.items():
         if not path.exists():
+            logger.error("Required forecast model is missing: %s", path.name)
+
             raise HTTPException(
-                status_code=404,
-                detail=f"{name.capitalize()} model not found: {path.name}"
+                status_code=503,
+                detail=f"The {name} forecast model is unavailable.",
             )
 
     try:
         df = pd.read_csv(data_path)
 
-        df["date"] = pd.to_datetime(df["date"])
-        df = df.sort_values("date").reset_index(drop=True)
+        required_columns = {"date", "close", "high", "low"}
 
-        # Feature engineering (must match training features)
+        if not required_columns.issubset(df.columns):
+            raise ValueError("Historical dataset is missing required columns.")
+
+        # Normalize dates and prices before calculating model features.
+        df["date"] = pd.to_datetime(df["date"], errors="coerce")
+
+        for column in ("close", "high", "low"):
+            df[column] = pd.to_numeric(df[column], errors="coerce")
+
+        df = (
+            df.dropna(subset=["date", "close", "high", "low"])
+            .sort_values("date")
+            .reset_index(drop=True)
+        )
+
+        # Feature engineering must remain consistent with model training.
         df["return_1d"] = df["close"].pct_change()
         df["return_5d"] = df["close"].pct_change(5)
 
@@ -183,12 +355,13 @@ def get_gold_forecast():
             "volatility_7",
         ]
 
+        # Use the most recent row with all required features available.
         latest = df.dropna(subset=features).tail(1)
 
         if latest.empty:
             raise HTTPException(
                 status_code=422,
-                detail="Not enough historical data for prediction"
+                detail="Not enough valid historical data for prediction.",
             )
 
         X_latest = latest[features]
@@ -197,24 +370,35 @@ def get_gold_forecast():
         last_high = float(latest["high"].iloc[0])
         last_low = float(latest["low"].iloc[0])
 
-        # Load all three models
+        # Load the three trained XGBoost models.
         models = {
             name: joblib.load(path)
             for name, path in model_files.items()
         }
 
-        # Predict percentage changes and convert them to prices
+        baseline_prices = {
+            "high": last_high,
+            "low": last_low,
+            "close": last_close,
+        }
+
         forecasts = {}
 
+        # Convert predicted returns into estimated market prices.
         for name, model in models.items():
             predicted_return = float(model.predict(X_latest)[0])
+
+            if not math.isfinite(predicted_return):
+                raise ValueError(
+                    f"The {name} model returned an invalid prediction."
+                )
+
             predicted_price = last_close * (1 + predicted_return)
 
-            baseline_prices = {
-                "high": last_high,
-                "low": last_low,
-                "close": last_close,
-            }
+            if not math.isfinite(predicted_price):
+                raise ValueError(
+                    f"The {name} model produced an invalid price."
+                )
 
             baseline_price = baseline_prices[name]
 
@@ -244,94 +428,99 @@ def get_gold_forecast():
 
     except HTTPException:
         raise
-    except Exception as error:
+
+    except Exception:
+        logger.exception("Next-day gold forecast generation failed")
+
         raise HTTPException(
             status_code=500,
-            detail=f"Forecast generation failed: {error}"
+            detail="Could not generate the gold forecast.",
         )
-    
-# Experimental 7-day gold forecast
+
+
+# -------------------------------------------------------------------
+# Experimental seven-day gold forecast
+# -------------------------------------------------------------------
+# Delegate forecast generation to the dedicated forecast service.
+# Unexpected errors are handled by the global exception handler.
 @app.get("/ml/forecast/7-days")
 def get_gold_7_day_forecast():
-    try:
-        return generate_forecast()
+    return generate_forecast()
 
-    except Exception as error:
-        raise HTTPException(
-            status_code=500,
-            detail=f"7-day forecast generation failed: {error}"
-        )
-    
 
+# -------------------------------------------------------------------
 # Historical gold prices and saved forecasts
+# -------------------------------------------------------------------
+# Retrieve actual historical prices, all saved forecasts, and the
+# latest available historical forecast for each target date.
+
 @app.get("/ml/forecasts/history")
-def get_forecast_history():
+def get_forecast_history(db: Session = Depends(get_db)):
     try:
-        with engine.connect() as connection:
-            price_rows = connection.execute(
-                text("""
-                    SELECT
-                        p.price_date,
-                        p.open,
-                        p.high,
-                        p.low,
-                        p.close
-                    FROM price_history p
-                    JOIN assets a ON a.id = p.asset_id
-                    WHERE a.symbol = 'XAU'
-                    ORDER BY p.price_date ASC
-                """)
-            ).mappings().all()
+        price_rows = db.execute(
+            text("""
+                SELECT
+                    p.price_date,
+                    p.open,
+                    p.high,
+                    p.low,
+                    p.close
+                FROM price_history p
+                JOIN assets a ON a.id = p.asset_id
+                WHERE a.symbol = 'XAU'
+                ORDER BY p.price_date ASC
+            """)
+        ).mappings().all()
 
-            forecast_rows = connection.execute(
-                text("""
-                    SELECT
-                        f.target_date,
-                        f.horizon_days,
-                        f.target_metric,
-                        f.predicted_value,
-                        f.generated_at,
-                        mv.model_name,
-                        mv.version
-                    FROM forecasts f
-                    JOIN assets a ON a.id = f.asset_id
-                    JOIN model_versions mv
-                        ON mv.id = f.model_version_id
-                    WHERE a.symbol = 'XAU'
-                    ORDER BY f.generated_at ASC, f.target_date ASC
-                """)
-            ).mappings().all()
+        forecast_rows = db.execute(
+            text("""
+                SELECT
+                    f.target_date,
+                    f.horizon_days,
+                    f.target_metric,
+                    f.predicted_value,
+                    f.generated_at,
+                    mv.model_name,
+                    mv.version
+                FROM forecasts f
+                JOIN assets a ON a.id = f.asset_id
+                JOIN model_versions mv
+                    ON mv.id = f.model_version_id
+                WHERE a.symbol = 'XAU'
+                ORDER BY f.generated_at ASC, f.target_date ASC
+            """)
+        ).mappings().all()
 
-            historical_forecast_rows = connection.execute(
-                text("""
-                    SELECT DISTINCT ON (
-                        f.target_date,
-                        f.target_metric
-                    )
-                        f.target_date,
-                        f.horizon_days,
-                        f.target_metric,
-                        f.predicted_value,
-                        f.generated_at,
-                        p.close AS actual_close,
-                        mv.model_name,
-                        mv.version
-                    FROM forecasts f
-                    JOIN assets a ON a.id = f.asset_id
-                    JOIN price_history p
-                        ON p.asset_id = f.asset_id
-                        AND p.price_date = f.target_date
-                    JOIN model_versions mv
-                        ON mv.id = f.model_version_id
-                    WHERE a.symbol = 'XAU'
-                      AND f.target_metric = 'close'
-                      AND f.generated_at::date < f.target_date
-                    ORDER BY
-                        f.target_date,
-                        f.target_metric,
-                        f.generated_at DESC
-                """)
-            ).mappings().all()
+        historical_forecast_rows = db.execute(
+            text("""
+                SELECT DISTINCT ON (
+                    f.target_date,
+                    f.target_metric
+                )
+                    f.target_date,
+                    f.horizon_days,
+                    f.target_metric,
+                    f.predicted_value,
+                    f.generated_at,
+                    p.close AS actual_close,
+                    mv.model_name,
+                    mv.version
+                FROM forecasts f
+                JOIN assets a ON a.id = f.asset_id
+                JOIN price_history p
+                    ON p.asset_id = f.asset_id
+                    AND p.price_date = f.target_date
+                JOIN model_versions mv
+                    ON mv.id = f.model_version_id
+                WHERE a.symbol = 'XAU'
+                    AND f.target_metric = 'close'
+                    AND f.generated_at::date < f.target_date
+                ORDER BY
+                    f.target_date,
+                    f.target_metric,
+                    f.generated_at DESC
+            """)
+        ).mappings().all()
 
         prices = [
             {
@@ -383,8 +572,10 @@ def get_forecast_history():
             "total_historical_forecast_records": len(historical_forecasts),
         }
 
-    except Exception as error:
+    except SQLAlchemyError:
+        logger.exception("Failed to retrieve forecast history from database")
+
         raise HTTPException(
-            status_code=500,
-            detail=f"Could not retrieve forecast history: {error}"
+            status_code=503,
+            detail="Database service is currently unavailable.",
         )
