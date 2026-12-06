@@ -1,0 +1,8 @@
+horizon,mae,rmse,r2,training_samples,test_samples,model_path
+1,110.2531173054678,137.3434252017046,0.8370848146223357,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d1.joblib
+2,138.6325136480331,173.84941814054596,0.7388687020681259,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d2.joblib
+3,136.462166727886,172.70541240285903,0.7420929014763539,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d3.joblib
+4,143.46135972036743,184.86328265703926,0.7033989855702621,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d4.joblib
+5,178.2401272024787,230.093202562989,0.5396302677351138,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d5.joblib
+6,190.0746957079784,248.80759855656743,0.46097216149814835,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d6.joblib
+7,207.27084561181465,269.3102662942119,0.371083298637388,977,245,D:\myprojects\githubprojects\asset-pulse\models\random_forest_close_d7.joblib

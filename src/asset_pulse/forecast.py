@@ -94,11 +94,15 @@ def get_next_trading_dates(last_date, count):
     return dates
 
 
-def predict_random_forest(latest_features, last_close):
-    model_path = MODEL_DIR / "random_forest.joblib"
+def predict_random_forest(latest_features, last_close, horizon):
+    model_path = (
+        MODEL_DIR / f"random_forest_close_d{horizon}.joblib"
+    )
 
     if not model_path.exists():
-        return None
+        raise FileNotFoundError(
+            f"Random Forest model not found: {model_path}"
+        )
 
     model = joblib.load(model_path)
 
@@ -212,11 +216,6 @@ def generate_forecast():
         FORECAST_DAYS,
     )
 
-    random_forest_prediction = predict_random_forest(
-        latest_features,
-        last_close,
-    )
-
     forecasts = []
 
     for horizon in range(1, FORECAST_DAYS + 1):
@@ -228,10 +227,10 @@ def generate_forecast():
                 "low": round(last_close, 2),
                 "close": round(last_close, 2),
             },
-            "random_forest": (
-                random_forest_prediction
-                if horizon == 1
-                else None
+            "random_forest": predict_random_forest(
+                latest_features,
+                last_close,
+                horizon,
             ),
             "xgboost": {},
         }
@@ -284,7 +283,6 @@ def generate_forecast():
         "status": "experimental",
         "last_date": last_date.strftime("%Y-%m-%d"),
         "last_close": round(last_close, 2),
-
         "historical": [
             {
                 "date": row.date.strftime("%Y-%m-%d"),
@@ -292,9 +290,7 @@ def generate_forecast():
             }
             for row in df.tail(HISTORY_DAYS).itertuples()
         ],
-
         "forecasts": forecasts,
-
         "warning": (
             "Experimental forecasts. Predictions are not "
             "validated as reliable. Not financial advice."
