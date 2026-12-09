@@ -5,9 +5,11 @@ import joblib
 import pandas as pd
 from sqlalchemy import text
 
-from asset_pulse.data_fetcher import update_gold_history
+from asset_pulse.data_fetcher import (
+    update_gold_history,
+    import_gold_prices,
+)
 from asset_pulse.db.session import engine
-
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_FILE = ROOT_DIR / "data" / "raw" / "gold_daily.csv"
@@ -205,6 +207,7 @@ def save_xgboost_forecasts(forecasts):
 
 def generate_forecast():
     update_gold_history()
+    import_gold_prices()
 
     df, latest_features, latest = prepare_latest_features()
 
