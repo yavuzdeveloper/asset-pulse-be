@@ -457,6 +457,7 @@ def get_gold_7_day_forecast():
 @app.get("/ml/forecasts/history")
 def get_forecast_history(db: Session = Depends(get_db)):
     try:
+        # Retrieve actual historical prices.
         price_rows = db.execute(
             text("""
                 SELECT
@@ -468,10 +469,12 @@ def get_forecast_history(db: Session = Depends(get_db)):
                 FROM price_history p
                 JOIN assets a ON a.id = p.asset_id
                 WHERE a.symbol = 'XAU'
+                    AND EXTRACT(ISODOW FROM p.price_date) BETWEEN 1 AND 5
                 ORDER BY p.price_date ASC
             """)
         ).mappings().all()
 
+        # Retrieve all saved forecasts.
         forecast_rows = db.execute(
             text("""
                 SELECT
@@ -491,12 +494,11 @@ def get_forecast_history(db: Session = Depends(get_db)):
             """)
         ).mappings().all()
 
+        # Retrieve historical XGBoost close forecasts only.
+        # Exclude weekends and forecasts targeting dates without actual prices.
         historical_forecast_rows = db.execute(
             text("""
-                SELECT DISTINCT ON (
-                    f.target_date,
-                    f.target_metric
-                )
+                SELECT DISTINCT ON (f.target_date)
                     f.target_date,
                     f.horizon_days,
                     f.target_metric,
@@ -506,7 +508,8 @@ def get_forecast_history(db: Session = Depends(get_db)):
                     mv.model_name,
                     mv.version
                 FROM forecasts f
-                JOIN assets a ON a.id = f.asset_id
+                JOIN assets a
+                    ON a.id = f.asset_id
                 JOIN price_history p
                     ON p.asset_id = f.asset_id
                     AND p.price_date = f.target_date
@@ -514,10 +517,18 @@ def get_forecast_history(db: Session = Depends(get_db)):
                     ON mv.id = f.model_version_id
                 WHERE a.symbol = 'XAU'
                     AND f.target_metric = 'close'
-                    AND f.generated_at::date < f.target_date
+                    AND mv.model_name LIKE 'XGBoost_close_d%'
+                    AND f.target_date <= (
+                        SELECT MAX(ph.price_date)
+                        FROM price_history ph
+                        WHERE ph.asset_id = f.asset_id
+                    )
+                    AND EXTRACT(ISODOW FROM f.target_date) BETWEEN 1 AND 5
+                    AND f.generated_at < (
+                        f.target_date::timestamp AT TIME ZONE 'UTC'
+                    )
                 ORDER BY
                     f.target_date,
-                    f.target_metric,
                     f.generated_at DESC
             """)
         ).mappings().all()

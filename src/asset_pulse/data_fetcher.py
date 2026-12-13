@@ -30,24 +30,50 @@ def update_gold_history():
         },
         timeout=20,
     )
-
     response.raise_for_status()
 
-    bars = response.json()["bars"]
+    status_response = httpx.get(
+        "https://api.goldprice.dev/v1/status",
+        timeout=20,
+    )
+    status_response.raise_for_status()
 
-    new_data = pd.DataFrame([
-        {
-            "date": pd.to_datetime(bar["bar_start"]).strftime("%Y-%m-%d"),
-            "open": bar["open"],
-            "high": bar["high"],
-            "low": bar["low"],
-            "close": bar["close"],
-        }
-        for bar in bars
-        if bar.get("is_closed") is True
-    ])
+    bars = response.json()["bars"]
+    xau_status = status_response.json()["checks"]["xau_bars"]
+
+    market_closed = xau_status.get("market_session") == "closed"
+    latest_bar_date = pd.to_datetime(
+        xau_status["latest_bar_start"], utc=True
+    ).date()
+
+    eligible_bars = []
+
+    for bar in bars:
+        bar_date = pd.to_datetime(
+            bar["bar_start"], utc=True
+        ).date()
+
+        is_closed = bar.get("is_closed") is True
+
+        is_final_session_bar = (
+            market_closed
+            and bar_date < today
+            and bar_date == latest_bar_date
+        )
+
+        if is_closed or is_final_session_bar:
+            eligible_bars.append({
+                "date": bar_date.strftime("%Y-%m-%d"),
+                "open": bar["open"],
+                "high": bar["high"],
+                "low": bar["low"],
+                "close": bar["close"],
+            })
+
+    new_data = pd.DataFrame(eligible_bars)
 
     if new_data.empty:
+        print("No eligible price bars returned by API.")
         return
 
     if DATA_FILE.exists():
@@ -74,6 +100,9 @@ def update_gold_history():
 
     DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
     combined.to_csv(DATA_FILE, index=False)
+
+    print(f"Latest CSV date: {combined['date'].iloc[-1]}")
+
 
 def import_gold_prices():
     df = pd.read_csv(DATA_FILE)
