@@ -16,6 +16,7 @@ from sqlalchemy.orm import Session
 
 from asset_pulse.db.session import get_db
 from asset_pulse.forecast import generate_forecast
+from .scheduler import scheduler
 
 
 # -------------------------------------------------------------------
@@ -39,6 +40,20 @@ app = FastAPI(
     description="Real-time Asset Intelligence Platform",
     version="1.0.0",
 )
+
+
+@app.on_event("startup")
+def start_scheduler():
+    if not scheduler.running:
+        scheduler.start()
+        logger.info("Background scheduler started")
+
+
+@app.on_event("shutdown")
+def stop_scheduler():
+    if scheduler.running:
+        scheduler.shutdown()
+        logger.info("Background scheduler stopped")
 
 
 # -------------------------------------------------------------------

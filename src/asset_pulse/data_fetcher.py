@@ -148,4 +148,13 @@ def import_gold_prices():
             records,
         )
 
-    print(f"{len(records)} price records imported.")
+        
+
+        print(f"{len(records)} price records imported.")
+
+
+def update_gold_data():
+    update_gold_history()
+    import_gold_prices()
+
+   
