@@ -15,7 +15,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from asset_pulse.db.session import get_db
-from asset_pulse.forecast import generate_forecast
+from asset_pulse.forecast import generate_forecast, refresh_forecast
 from .scheduler import scheduler
 
 
@@ -47,6 +47,12 @@ def start_scheduler():
     if not scheduler.running:
         scheduler.start()
         logger.info("Background scheduler started")
+
+    try:
+        logger.info("Checking gold forecast snapshot...")
+        refresh_forecast()
+    except Exception:
+        logger.exception("Initial forecast refresh failed")
 
 
 @app.on_event("shutdown")

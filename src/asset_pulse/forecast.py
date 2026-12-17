@@ -1,8 +1,10 @@
 
+import json
 from pathlib import Path
 
 import joblib
 import pandas as pd
+from fastapi import HTTPException
 from sqlalchemy import text
 
 from asset_pulse.data_fetcher import (
@@ -11,9 +13,14 @@ from asset_pulse.data_fetcher import (
 )
 from asset_pulse.db.session import engine
 
+
 ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_FILE = ROOT_DIR / "data" / "raw" / "gold_daily.csv"
 MODEL_DIR = ROOT_DIR / "models"
+
+SNAPSHOT_FILE = (
+    ROOT_DIR / "data" / "processed" / "latest_gold_forecast.json"
+)
 
 FEATURES = [
     "close",
@@ -84,8 +91,16 @@ def prepare_latest_features():
 
 
 def get_next_trading_dates(last_date, count):
+    """
+    Generate future weekdays starting after the later of
+    the latest available data date and today's UTC date.
+    """
     dates = []
-    current_date = pd.Timestamp(last_date).normalize()
+
+    last_date = pd.Timestamp(last_date).normalize()
+    today = pd.Timestamp.now(tz="UTC").tz_localize(None).normalize()
+
+    current_date = max(last_date, today)
 
     while len(dates) < count:
         current_date += pd.Timedelta(days=1)
@@ -205,7 +220,7 @@ def save_xgboost_forecasts(forecasts):
     print(f"{saved_count} forecast records saved.")
 
 
-def generate_forecast():
+def refresh_forecast():
     update_gold_history()
     import_gold_prices()
 
@@ -218,6 +233,28 @@ def generate_forecast():
         last_date,
         FORECAST_DAYS,
     )
+
+    # Reuse the existing snapshot when its data and forecast dates are current.
+    if SNAPSHOT_FILE.exists():
+        try:
+            with SNAPSHOT_FILE.open("r", encoding="utf-8") as file:
+                previous_snapshot = json.load(file)
+
+            previous_dates = [
+                day["date"]
+                for day in previous_snapshot.get("forecasts", [])
+            ]
+
+            if (
+                previous_snapshot.get("last_date")
+                == last_date.strftime("%Y-%m-%d")
+                and previous_dates == forecast_dates
+            ):
+                print("Forecast snapshot is already up to date.")
+                return previous_snapshot
+
+        except (OSError, json.JSONDecodeError, KeyError):
+            pass
 
     forecasts = []
 
@@ -277,9 +314,7 @@ def generate_forecast():
 
         forecasts.append(day)
 
-    save_xgboost_forecasts(forecasts)
-
-    return {
+    result = {
         "symbol": "XAU",
         "currency": "USD",
         "unit": "troy_oz",
@@ -299,3 +334,42 @@ def generate_forecast():
             "validated as reliable. Not financial advice."
         ),
     }
+
+    # Save XGBoost predictions to the database.
+    save_xgboost_forecasts(forecasts)
+
+    # Save the complete forecast response for frontend requests.
+    SNAPSHOT_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
+    temp_file = SNAPSHOT_FILE.with_suffix(".tmp")
+
+    with temp_file.open("w", encoding="utf-8") as file:
+        json.dump(result, file, indent=2)
+
+    temp_file.replace(SNAPSHOT_FILE)
+
+    print("Latest forecast snapshot updated.")
+
+    return result
+
+
+def generate_forecast():
+    """Return the latest saved forecast without running ML models."""
+    if not SNAPSHOT_FILE.exists():
+        raise HTTPException(
+            status_code=503,
+            detail="Forecast data is not available yet.",
+        )
+
+    try:
+        with SNAPSHOT_FILE.open("r", encoding="utf-8") as file:
+            return json.load(file)
+
+    except (OSError, json.JSONDecodeError):
+        raise HTTPException(
+            status_code=503,
+            detail="Saved forecast data is currently unavailable.",
+        )
