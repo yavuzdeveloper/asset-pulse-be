@@ -13,68 +13,82 @@ ROOT_DIR = Path(__file__).resolve().parents[2]
 DATA_FILE = ROOT_DIR / "data" / "raw" / "gold_daily.csv"
 
 API_URL = "https://api.goldprice.dev/v1/bars"
+STATUS_URL = "https://api.goldprice.dev/v1/status"
 
 
 def update_gold_history():
     today = datetime.now(timezone.utc).date()
     start_date = today - timedelta(days=29)
 
-    response = httpx.get(
-        API_URL,
-        params={
-            "symbol": "XAU-USD-SPOT",
-            "interval": "1d",
-            "from": start_date.isoformat(),
-            "to": today.isoformat(),
-            "limit": 30,
-        },
-        timeout=20,
+    with httpx.Client(timeout=30) as client:
+        response = client.get(
+            API_URL,
+            params={
+                "symbol": "XAU-USD-SPOT",
+                "interval": "1d",
+                "from": start_date.isoformat(),
+                "to": today.isoformat(),
+                "limit": 30,
+            },
+        )
+        response.raise_for_status()
+
+        status_response = client.get(STATUS_URL)
+        status_response.raise_for_status()
+
+    bars = response.json().get("bars", [])
+    status = status_response.json().get("checks", {}).get(
+        "xau_bars", {}
     )
-    response.raise_for_status()
 
-    status_response = httpx.get(
-        "https://api.goldprice.dev/v1/status",
-        timeout=20,
+    market_closed = status.get("market_session") == "closed"
+
+    latest_bar_start = status.get("latest_bar_start")
+    latest_bar_date = (
+        pd.to_datetime(latest_bar_start, utc=True).date()
+        if latest_bar_start
+        else None
     )
-    status_response.raise_for_status()
-
-    bars = response.json()["bars"]
-    xau_status = status_response.json()["checks"]["xau_bars"]
-
-    market_closed = xau_status.get("market_session") == "closed"
-    latest_bar_date = pd.to_datetime(
-        xau_status["latest_bar_start"], utc=True
-    ).date()
 
     eligible_bars = []
 
     for bar in bars:
+        bar_start = bar.get("bar_start")
+
+        if not bar_start:
+            continue
+
         bar_date = pd.to_datetime(
-            bar["bar_start"], utc=True
+            bar_start, utc=True
         ).date()
 
         is_closed = bar.get("is_closed") is True
 
         is_final_session_bar = (
             market_closed
-            and bar_date < today
+            and latest_bar_date is not None
             and bar_date == latest_bar_date
         )
 
-        if is_closed or is_final_session_bar:
-            eligible_bars.append({
-                "date": bar_date.strftime("%Y-%m-%d"),
-                "open": bar["open"],
-                "high": bar["high"],
-                "low": bar["low"],
-                "close": bar["close"],
-            })
+        if not (is_closed or is_final_session_bar):
+            continue
 
-    new_data = pd.DataFrame(eligible_bars)
+        if bar.get("close") is None:
+            continue
 
-    if new_data.empty:
+        eligible_bars.append({
+            "date": bar_date.strftime("%Y-%m-%d"),
+            "open": bar.get("open"),
+            "high": bar.get("high"),
+            "low": bar.get("low"),
+            "close": bar["close"],
+        })
+
+    if not eligible_bars:
         print("No eligible price bars returned by API.")
         return
+
+    new_data = pd.DataFrame(eligible_bars)
 
     if DATA_FILE.exists():
         old_data = pd.read_csv(DATA_FILE)
@@ -88,28 +102,62 @@ def update_gold_history():
     combined["date"] = pd.to_datetime(
         combined["date"],
         errors="coerce",
-    )
+        utc=True,
+    ).dt.tz_localize(None)
+
+    price_columns = ["open", "high", "low", "close"]
+
+    for column in price_columns:
+        combined[column] = pd.to_numeric(
+            combined[column],
+            errors="coerce",
+        )
 
     combined = (
-        combined.dropna(subset=["date"])
-        .drop_duplicates(subset=["date"], keep="last")
+        combined.dropna(subset=["date", "close"])
         .sort_values("date")
+        .drop_duplicates(subset=["date"], keep="last")
     )
 
-    combined["date"] = combined["date"].dt.strftime("%Y-%m-%d")
+    combined["date"] = combined["date"].dt.strftime(
+        "%Y-%m-%d"
+    )
 
-    DATA_FILE.parent.mkdir(parents=True, exist_ok=True)
+    DATA_FILE.parent.mkdir(
+        parents=True,
+        exist_ok=True,
+    )
+
     combined.to_csv(DATA_FILE, index=False)
 
     print(f"Latest CSV date: {combined['date'].iloc[-1]}")
+    print(f"Total CSV records: {len(combined)}")
 
 
 def import_gold_prices():
+    if not DATA_FILE.exists():
+        raise FileNotFoundError(
+            f"Gold history CSV not found: {DATA_FILE}"
+        )
+
     df = pd.read_csv(DATA_FILE)
+
+    if df.empty:
+        print("Gold history CSV is empty.")
+        return
+
+    df["date"] = pd.to_datetime(
+        df["date"],
+        errors="coerce",
+    ).dt.strftime("%Y-%m-%d")
+
+    df = df.dropna(subset=["date", "close"])
 
     with engine.begin() as connection:
         asset_id = connection.execute(
-            text("SELECT id FROM assets WHERE symbol = 'XAU'")
+            text(
+                "SELECT id FROM assets WHERE symbol = 'XAU'"
+            )
         ).scalar_one()
 
         records = []
@@ -148,13 +196,9 @@ def import_gold_prices():
             records,
         )
 
-        
-
-        print(f"{len(records)} price records imported.")
+    print(f"{len(records)} price records imported.")
 
 
 def update_gold_data():
     update_gold_history()
     import_gold_prices()
-
-   
