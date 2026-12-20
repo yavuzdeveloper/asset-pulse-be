@@ -327,8 +327,10 @@ def get_gold_forecast():
     # Check model availability before attempting to load model files.
     for name, path in model_files.items():
         if not path.exists():
-            logger.error("Required forecast model is missing: %s", path.name)
-
+            logger.error(
+                "Required forecast model is missing: %s",
+                path.name,
+            )
             raise HTTPException(
                 status_code=503,
                 detail=f"The {name} forecast model is unavailable.",
@@ -340,13 +342,18 @@ def get_gold_forecast():
         required_columns = {"date", "close", "high", "low"}
 
         if not required_columns.issubset(df.columns):
-            raise ValueError("Historical dataset is missing required columns.")
+            raise ValueError(
+                "Historical dataset is missing required columns."
+            )
 
         # Normalize dates and prices before calculating model features.
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
 
         for column in ("close", "high", "low"):
-            df[column] = pd.to_numeric(df[column], errors="coerce")
+            df[column] = pd.to_numeric(
+                df[column],
+                errors="coerce",
+            )
 
         df = (
             df.dropna(subset=["date", "close", "high", "low"])
@@ -388,6 +395,12 @@ def get_gold_forecast():
         X_latest = latest[features]
 
         last_close = float(latest["close"].iloc[0])
+        last_date = latest["date"].iloc[0]
+
+        forecast_date = (
+            last_date + pd.offsets.BDay(1)
+        ).strftime("%Y-%m-%d")
+
         last_high = float(latest["high"].iloc[0])
         last_low = float(latest["low"].iloc[0])
 
@@ -405,9 +418,11 @@ def get_gold_forecast():
 
         forecasts = {}
 
-        # Convert predicted returns into estimated market prices.
+        # Generate predictions for all three target metrics.
         for name, model in models.items():
-            predicted_return = float(model.predict(X_latest)[0])
+            predicted_return = float(
+                model.predict(X_latest)[0]
+            )
 
             if not math.isfinite(predicted_return):
                 raise ValueError(
@@ -424,12 +439,19 @@ def get_gold_forecast():
             baseline_price = baseline_prices[name]
 
             forecasts[name] = {
-                "predicted_price": predicted_price,
-                "predicted_return_percent": predicted_return * 100,
-                "baseline_price": baseline_price,
-                "difference_vs_baseline": predicted_price - baseline_price,
+                "predicted_price": round(predicted_price, 2),
+                "predicted_return_percent": round(
+                    predicted_return * 100,
+                    4,
+                ),
+                "baseline_price": round(baseline_price, 2),
+                "difference_vs_baseline": round(
+                    predicted_price - baseline_price,
+                    2,
+                ),
             }
 
+        # Return only after all three predictions have been generated.
         return {
             "symbol": "XAU",
             "currency": "USD",
@@ -437,12 +459,12 @@ def get_gold_forecast():
             "model": "XGBoost",
             "status": "experimental",
             "horizon": "next_trading_day",
-            "last_date": latest["date"].iloc[0].strftime("%Y-%m-%d"),
+            "forecast_date": forecast_date,
+            "last_date": last_date.strftime("%Y-%m-%d"),
             "last_close": last_close,
             "forecasts": forecasts,
             "warning": (
                 "Experimental model predictions. "
-                "Low and Close models currently underperform the baseline. "
                 "Not financial advice."
             ),
         }
@@ -451,12 +473,15 @@ def get_gold_forecast():
         raise
 
     except Exception:
-        logger.exception("Next-day gold forecast generation failed")
+        logger.exception(
+            "Next-day gold forecast generation failed"
+        )
 
         raise HTTPException(
             status_code=500,
             detail="Could not generate the gold forecast.",
         )
+
 
 
 # -------------------------------------------------------------------
