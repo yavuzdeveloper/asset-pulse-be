@@ -17,6 +17,7 @@ from sqlalchemy.orm import Session
 from asset_pulse.db.session import get_db
 from asset_pulse.forecast import generate_forecast, refresh_forecast
 from .scheduler import scheduler
+import asyncio
 
 
 # -------------------------------------------------------------------
@@ -30,6 +31,10 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+
+# Keep the latest successful spot prices available during provider outages.
+_spot_cache = None
+_spot_cache_lock = asyncio.Lock()
 
 
 # -------------------------------------------------------------------
@@ -169,56 +174,100 @@ def get_metals():
 # -------------------------------------------------------------------
 # Live metal spot prices
 # -------------------------------------------------------------------
-# Retrieve gold and silver spot prices from the external XAUS API.
-# Provider errors are converted into controlled 502 responses.
+# Fetch live prices with a retry and fall back to the latest
+# successful response when the external provider is unavailable.
+
 @app.get("/metals/spot")
 async def get_metals_spot():
-    try:
-        async with httpx.AsyncClient(timeout=10.0) as client:
-            response = await client.get(
-                "https://xaus.com/api/v1/spot"
+    global _spot_cache
+
+    async with _spot_cache_lock:
+        last_error = None
+
+        for attempt in range(2):
+            try:
+                timeout = httpx.Timeout(20.0, connect=10.0)
+
+                async with httpx.AsyncClient(timeout=timeout) as client:
+                    response = await client.get(
+                        "https://xaus.com/api/v1/spot"
+                    )
+                    response.raise_for_status()
+
+                data = response.json()
+
+                gold_price = float(data["spot_usd_oz"])
+                silver_price = float(data["silver_usd_oz"])
+                updated_at = data["updated_at"]
+
+                if (
+                    not math.isfinite(gold_price)
+                    or not math.isfinite(silver_price)
+                ):
+                    raise ValueError(
+                        "Provider returned a non-finite price."
+                    )
+
+                result = {
+                    "gold": {
+                        "price": gold_price,
+                        "currency": "USD",
+                        "unit": "troy_oz",
+                    },
+                    "silver": {
+                        "price": silver_price,
+                        "currency": "USD",
+                        "unit": "troy_oz",
+                    },
+                    "updated_at": updated_at,
+                    "is_stale": False,
+                }
+
+                # Update the cache only after a successful response.
+                _spot_cache = result
+
+                return result
+
+            except (
+                httpx.HTTPError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as exc:
+                last_error = exc
+
+                logger.warning(
+                    "Spot price request failed (attempt %s/2): %s",
+                    attempt + 1,
+                    exc,
+                )
+
+                if attempt == 0:
+                    await asyncio.sleep(1)
+
+        # Return the last successful prices if the provider is down.
+        if _spot_cache is not None:
+            logger.warning(
+                "Returning cached spot prices because the provider is unavailable."
             )
-            response.raise_for_status()
 
-        data = response.json()
+            return {
+                **_spot_cache,
+                "is_stale": True,
+            }
 
-        gold_price = float(data["spot_usd_oz"])
-        silver_price = float(data["silver_usd_oz"])
-        updated_at = data["updated_at"]
-
-        # Reject invalid numeric values returned by the provider.
-        if not math.isfinite(gold_price) or not math.isfinite(silver_price):
-            raise ValueError("Provider returned a non-finite price.")
-
-        return {
-            "gold": {
-                "price": gold_price,
-                "currency": "USD",
-                "unit": "troy_oz",
-            },
-            "silver": {
-                "price": silver_price,
-                "currency": "USD",
-                "unit": "troy_oz",
-            },
-            "updated_at": updated_at,
-        }
-
-    except httpx.HTTPError:
-        logger.exception("Metal price provider request failed")
+        logger.error(
+            "Spot price provider unavailable and no cached prices exist: %s",
+            last_error,
+        )
 
         raise HTTPException(
             status_code=502,
-            detail="Metal price provider is currently unavailable.",
+            detail="Metal price provider is currently unavailable and no cached prices exist.",
         )
 
-    except (KeyError, TypeError, ValueError):
-        logger.exception("Metal price provider returned invalid data")
 
-        raise HTTPException(
-            status_code=502,
-            detail="Metal price provider returned an invalid response.",
-        )
+
 
 
 # -------------------------------------------------------------------

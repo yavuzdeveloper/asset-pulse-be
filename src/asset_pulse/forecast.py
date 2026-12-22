@@ -1,6 +1,7 @@
 
 import json
 from pathlib import Path
+from threading import Lock
 
 import joblib
 import pandas as pd
@@ -38,6 +39,9 @@ METRICS = ["high", "low", "close"]
 
 HISTORY_DAYS = 1278
 FORECAST_DAYS = 7
+
+# Prevent simultaneous API requests from refreshing the forecast together.
+_forecast_refresh_lock = Lock()
 
 
 def prepare_latest_features():
@@ -186,6 +190,28 @@ def save_xgboost_forecasts(forecasts):
                         f"Model version not found: {model_name}"
                     )
 
+                parameters = {
+                    "asset_id": asset_id,
+                    "model_version_id": model_version_id,
+                    "target_date": day["date"],
+                    "horizon_days": day["horizon"],
+                    "target_metric": metric,
+                    "predicted_value": predicted_value,
+                }
+
+                # Replace the matching forecast instead of inserting duplicates.
+                connection.execute(
+                    text("""
+                        DELETE FROM forecasts
+                        WHERE asset_id = :asset_id
+                          AND model_version_id = :model_version_id
+                          AND target_date = :target_date
+                          AND horizon_days = :horizon_days
+                          AND target_metric = :target_metric
+                    """),
+                    parameters,
+                )
+
                 connection.execute(
                     text("""
                         INSERT INTO forecasts (
@@ -205,14 +231,7 @@ def save_xgboost_forecasts(forecasts):
                             :predicted_value
                         )
                     """),
-                    {
-                        "asset_id": asset_id,
-                        "model_version_id": model_version_id,
-                        "target_date": day["date"],
-                        "horizon_days": day["horizon"],
-                        "target_metric": metric,
-                        "predicted_value": predicted_value,
-                    },
+                    parameters,
                 )
 
                 saved_count += 1
@@ -356,20 +375,68 @@ def refresh_forecast():
     return result
 
 
-def generate_forecast():
-    """Return the latest saved forecast without running ML models."""
+
+def _load_forecast_snapshot():
+    """Load the saved forecast snapshot, returning None if it is invalid."""
     if not SNAPSHOT_FILE.exists():
-        raise HTTPException(
-            status_code=503,
-            detail="Forecast data is not available yet.",
-        )
+        return None
 
     try:
         with SNAPSHOT_FILE.open("r", encoding="utf-8") as file:
-            return json.load(file)
+            result = json.load(file)
 
+        if not isinstance(result, dict):
+            return None
+
+        return result
     except (OSError, json.JSONDecodeError):
-        raise HTTPException(
-            status_code=503,
-            detail="Saved forecast data is currently unavailable.",
+        return None
+
+
+def _snapshot_is_current(result):
+    """Check that the snapshot contains the next seven expected weekdays."""
+    try:
+        last_date = result["last_date"]
+        forecasts = result["forecasts"]
+
+        if not isinstance(forecasts, list):
+            return False
+
+        actual_dates = [
+            pd.Timestamp(day["date"]).strftime("%Y-%m-%d")
+            for day in forecasts
+        ]
+
+        expected_dates = get_next_trading_dates(
+            last_date,
+            FORECAST_DAYS,
         )
+
+        return (
+            len(actual_dates) == FORECAST_DAYS
+            and actual_dates == expected_dates
+        )
+    except (KeyError, TypeError, ValueError):
+        return False
+
+
+def generate_forecast():
+    """Return the saved forecast, refreshing it when its dates are stale."""
+    result = _load_forecast_snapshot()
+
+    if result is not None and _snapshot_is_current(result):
+        return result
+
+    # Recheck after acquiring the lock: another request may have refreshed it.
+    with _forecast_refresh_lock:
+        result = _load_forecast_snapshot()
+
+        if result is not None and _snapshot_is_current(result):
+            return result
+
+        if result is None:
+            print("Forecast snapshot is missing or invalid. Refreshing...")
+        else:
+            print("Forecast snapshot is outdated. Refreshing...")
+
+        return refresh_forecast()

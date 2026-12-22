@@ -3,8 +3,8 @@
   "currency": "USD",
   "unit": "troy_oz",
   "status": "experimental",
-  "last_date": "2026-12-18",
-  "last_close": 3657.88,
+  "last_date": "2026-12-21",
+  "last_close": 3624.76,
   "historical": [
     {
       "date": "2021-12-13",
@@ -5069,126 +5069,130 @@
     {
       "date": "2026-12-18",
       "close": 3657.88
+    },
+    {
+      "date": "2026-12-21",
+      "close": 3624.76
     }
   ],
   "forecasts": [
     {
       "horizon": 1,
-      "date": "2026-12-21",
+      "date": "2026-12-23",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3671.75
+        "close": 3635.82
       },
       "xgboost": {
-        "high": 3692.03,
-        "low": 3638.9,
-        "close": 3672.86
+        "high": 3646.2,
+        "low": 3600.27,
+        "close": 3630.09
       }
     },
     {
       "horizon": 2,
-      "date": "2026-12-22",
+      "date": "2026-12-24",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3701.47
+        "close": 3665.34
       },
       "xgboost": {
-        "high": 3732.35,
-        "low": 3662.17,
-        "close": 3708.57
+        "high": 3672.97,
+        "low": 3623.54,
+        "close": 3665.18
       }
     },
     {
       "horizon": 3,
-      "date": "2026-12-23",
+      "date": "2026-12-25",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3724.73
+        "close": 3693.49
       },
       "xgboost": {
-        "high": 3741.18,
-        "low": 3684.94,
-        "close": 3721.65
+        "high": 3694.36,
+        "low": 3638.99,
+        "close": 3670.35
       }
     },
     {
       "horizon": 4,
-      "date": "2026-12-24",
+      "date": "2026-12-28",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3742.52
+        "close": 3698.09
       },
       "xgboost": {
-        "high": 3743.96,
-        "low": 3687.98,
-        "close": 3725.31
+        "high": 3692.09,
+        "low": 3641.9,
+        "close": 3684.5
       }
     },
     {
       "horizon": 5,
-      "date": "2026-12-25",
+      "date": "2026-12-29",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3739.4
+        "close": 3694.44
       },
       "xgboost": {
-        "high": 3762.48,
-        "low": 3701.26,
-        "close": 3741.58
+        "high": 3716.04,
+        "low": 3660.06,
+        "close": 3698.66
       }
     },
     {
       "horizon": 6,
-      "date": "2026-12-28",
+      "date": "2026-12-30",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3770.59
+        "close": 3732.49
       },
       "xgboost": {
-        "high": 3771.89,
-        "low": 3711.11,
-        "close": 3751.12
+        "high": 3728.66,
+        "low": 3676.25,
+        "close": 3709.19
       }
     },
     {
       "horizon": 7,
-      "date": "2026-12-29",
+      "date": "2026-12-31",
       "naive": {
-        "high": 3657.88,
-        "low": 3657.88,
-        "close": 3657.88
+        "high": 3624.76,
+        "low": 3624.76,
+        "close": 3624.76
       },
       "random_forest": {
-        "close": 3811.1
+        "close": 3764.11
       },
       "xgboost": {
-        "high": 3787.46,
-        "low": 3730.65,
-        "close": 3775.63
+        "high": 3749.67,
+        "low": 3693.28,
+        "close": 3736.89
       }
     }
   ],
