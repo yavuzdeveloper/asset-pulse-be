@@ -33,6 +33,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Keep the latest successful spot prices available during provider outages.
+# This is an in-process fallback; it resets when the application restarts.
 _spot_cache = None
 _spot_cache_lock = asyncio.Lock()
 
@@ -109,9 +110,7 @@ async def handle_unexpected_exception(
 
     return JSONResponse(
         status_code=500,
-        content={
-            "detail": "An unexpected server error occurred."
-        },
+        content={"detail": "An unexpected server error occurred."},
     )
 
 
@@ -174,100 +173,252 @@ def get_metals():
 # -------------------------------------------------------------------
 # Live metal spot prices
 # -------------------------------------------------------------------
-# Fetch live prices with a retry and fall back to the latest
-# successful response when the external provider is unavailable.
+# Query both providers concurrently. The first valid provider response
+# wins. XAUS provides gold + silver; GoldPrice.dev currently provides
+# gold only. If both providers fail, return the last successful cache.
+
+
+# -------------------------------------------------------------------
+# Live metal spot prices
+# -------------------------------------------------------------------
+# Provider priority:
+# 1. XAUS - gold + silver spot prices
+# 2. Binance - XAUUSDT + XAGUSDT perpetual prices
+# 3. GoldPrice.dev - delayed gold spot price
+# 4. RAM cache - last successful prices
+
+
+async def fetch_xaus_spot(client: httpx.AsyncClient) -> dict:
+    response = await client.get(
+        "https://xaus.com/api/v1/spot",
+        params={"compact": "1"},
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    gold_price = float(data.get("spot_usd_oz") or data["xau"]["price"])
+    silver_price = float(data["silver_usd_oz"])
+
+    if not all(
+        math.isfinite(price) and price > 0 for price in (gold_price, silver_price)
+    ):
+        raise ValueError("XAUS returned invalid metal prices.")
+
+    data_state = data.get("data_state") or {}
+    age_seconds = data_state.get("age_seconds")
+
+    if (
+        data.get("stale") is True
+        or data_state.get("status") != "fresh"
+        or age_seconds is None
+        or float(age_seconds) > 60
+    ):
+        raise ValueError("XAUS price data is stale.")
+
+    return {
+        "gold": {
+            "price": gold_price,
+            "currency": "USD",
+            "unit": "troy_oz",
+        },
+        "silver": {
+            "price": silver_price,
+            "currency": "USD",
+            "unit": "troy_oz",
+        },
+        "source": "xaus",
+        "updated_at": data.get("price_as_of") or data.get("updated_at"),
+        "age_seconds": age_seconds,
+        "is_stale": False,
+    }
+
+
+async def fetch_binance_symbol(
+    client: httpx.AsyncClient,
+    symbol: str,
+) -> float:
+    response = await client.get(
+        "https://fapi.binance.com/fapi/v2/ticker/price",
+        params={"symbol": symbol},
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    if data.get("symbol") != symbol:
+        raise ValueError(f"Binance returned unexpected symbol: {symbol}")
+
+    price = float(data["price"])
+
+    if not math.isfinite(price) or price <= 0:
+        raise ValueError(f"Binance returned invalid price for {symbol}.")
+
+    return price
+
+
+async def fetch_binance_spot(client: httpx.AsyncClient) -> dict:
+    gold_price, silver_price = await asyncio.gather(
+        fetch_binance_symbol(client, "XAUUSDT"),
+        fetch_binance_symbol(client, "XAGUSDT"),
+    )
+
+    return {
+        "gold": {
+            "price": gold_price,
+            "currency": "USDT",
+            "unit": "troy_oz",
+        },
+        "silver": {
+            "price": silver_price,
+            "currency": "USDT",
+            "unit": "troy_oz",
+        },
+        "source": "binance",
+        "instrument_type": "perpetual_futures",
+        "updated_at": None,
+        "is_stale": False,
+    }
+
+
+async def fetch_goldprice_dev(client: httpx.AsyncClient) -> dict:
+    response = await client.get(
+        "https://api.goldprice.dev/v1/prices",
+        params={"symbol": "XAU-USD-SPOT"},
+    )
+    response.raise_for_status()
+    data = response.json()
+
+    symbols = data.get("symbols")
+
+    if not isinstance(symbols, list):
+        raise ValueError("GoldPrice.dev returned an invalid response.")
+
+    gold = next(
+        (item for item in symbols if item.get("symbol") == "XAU"),
+        None,
+    )
+
+    if gold is None:
+        raise ValueError("GoldPrice.dev did not return XAU.")
+
+    if (
+        gold.get("quote_currency") != "USD"
+        or gold.get("unit") not in ("troy_ounce", "toz")
+        or gold.get("contract_type") != "spot"
+    ):
+        raise ValueError("GoldPrice.dev returned an unexpected price unit.")
+
+    gold_price = float(gold["price"])
+
+    if not math.isfinite(gold_price) or gold_price <= 0:
+        raise ValueError("GoldPrice.dev returned an invalid gold price.")
+
+    delayed_minutes = int(data.get("delayed_minutes") or 0)
+
+    return {
+        "gold": {
+            "price": gold_price,
+            "currency": "USD",
+            "unit": "troy_oz",
+        },
+        "source": "goldprice_dev",
+        "updated_at": gold.get("computed_at"),
+        "is_stale": bool(gold.get("is_stale", False) or delayed_minutes > 0),
+        "delayed_minutes": delayed_minutes,
+    }
+
 
 @app.get("/metals/spot")
 async def get_metals_spot():
     global _spot_cache
 
+    timeout = httpx.Timeout(8.0, connect=3.0)
+
     async with _spot_cache_lock:
-        last_error = None
-
-        for attempt in range(2):
-            try:
-                timeout = httpx.Timeout(20.0, connect=10.0)
-
-                async with httpx.AsyncClient(timeout=timeout) as client:
-                    response = await client.get(
-                        "https://xaus.com/api/v1/spot"
-                    )
-                    response.raise_for_status()
-
-                data = response.json()
-
-                gold_price = float(data["spot_usd_oz"])
-                silver_price = float(data["silver_usd_oz"])
-                updated_at = data["updated_at"]
-
-                if (
-                    not math.isfinite(gold_price)
-                    or not math.isfinite(silver_price)
-                ):
-                    raise ValueError(
-                        "Provider returned a non-finite price."
-                    )
-
-                result = {
-                    "gold": {
-                        "price": gold_price,
-                        "currency": "USD",
-                        "unit": "troy_oz",
-                    },
-                    "silver": {
-                        "price": silver_price,
-                        "currency": "USD",
-                        "unit": "troy_oz",
-                    },
-                    "updated_at": updated_at,
-                    "is_stale": False,
-                }
-
-                # Update the cache only after a successful response.
-                _spot_cache = result
-
-                return result
-
-            except (
-                httpx.HTTPError,
-                KeyError,
-                TypeError,
-                ValueError,
-            ) as exc:
-                last_error = exc
-
-                logger.warning(
-                    "Spot price request failed (attempt %s/2): %s",
-                    attempt + 1,
-                    exc,
-                )
-
-                if attempt == 0:
-                    await asyncio.sleep(1)
-
-        # Return the last successful prices if the provider is down.
-        if _spot_cache is not None:
-            logger.warning(
-                "Returning cached spot prices because the provider is unavailable."
-            )
-
-            return {
-                **_spot_cache,
-                "is_stale": True,
+        async with httpx.AsyncClient(timeout=timeout) as client:
+            providers = {
+                "xaus": asyncio.create_task(fetch_xaus_spot(client)),
+                "binance": asyncio.create_task(fetch_binance_spot(client)),
+                "goldprice_dev": asyncio.create_task(fetch_goldprice_dev(client)),
             }
 
-        logger.error(
-            "Spot price provider unavailable and no cached prices exist: %s",
-            last_error,
-        )
+            last_errors = []
 
-        raise HTTPException(
-            status_code=502,
-            detail="Metal price provider is currently unavailable and no cached prices exist.",
-        )
+            try:
+                # Requests run concurrently, but provider priority
+                # determines which valid response is selected.
+                for provider_name in (
+                    "xaus",
+                    "binance",
+                    "goldprice_dev",
+                ):
+                    try:
+                        result = await providers[provider_name]
 
+                        # GoldPrice.dev provides gold only.
+                        # Preserve the last known silver quote.
+                        if "silver" not in result and _spot_cache:
+                            cached_silver = _spot_cache.get("silver")
 
+                            if cached_silver is not None:
+                                result["silver"] = cached_silver
 
+                        _spot_cache = result.copy()
+
+                        logger.info(
+                            "Metal prices served by %s",
+                            result["source"],
+                        )
+
+                        return result
+
+                    except (
+                        httpx.HTTPError,
+                        KeyError,
+                        TypeError,
+                        ValueError,
+                        asyncio.TimeoutError,
+                    ) as exc:
+                        last_errors.append(f"{provider_name}: {exc}")
+
+                        logger.warning(
+                            "Metal price provider %s failed: %s",
+                            provider_name,
+                            exc,
+                        )
+
+                # All providers failed; return the last known prices.
+                if _spot_cache is not None:
+                    logger.warning("All providers failed; returning cached prices.")
+
+                    cached_result = _spot_cache.copy()
+                    cached_result["is_stale"] = True
+                    cached_result["source"] = "cache"
+
+                    return cached_result
+
+                logger.error(
+                    "All metal price providers failed and cache is empty: %s",
+                    "; ".join(last_errors),
+                )
+
+                raise HTTPException(
+                    status_code=502,
+                    detail=(
+                        "Metal price providers are unavailable "
+                        "and no cached prices exist."
+                    ),
+                )
+
+            finally:
+                # Cancel unfinished provider requests.
+                for task in providers.values():
+                    if not task.done():
+                        task.cancel()
+
+                await asyncio.gather(
+                    *providers.values(),
+                    return_exceptions=True,
+                )
 
 
 # -------------------------------------------------------------------
@@ -311,10 +462,7 @@ def get_gold_history():
 
                 # Ignore invalid numeric values instead of returning
                 # corrupted price records to the frontend.
-                if not all(
-                    math.isfinite(value)
-                    for value in (close, high, low)
-                ):
+                if not all(math.isfinite(value) for value in (close, high, low)):
                     continue
 
                 prices.append(
@@ -391,9 +539,7 @@ def get_gold_forecast():
         required_columns = {"date", "close", "high", "low"}
 
         if not required_columns.issubset(df.columns):
-            raise ValueError(
-                "Historical dataset is missing required columns."
-            )
+            raise ValueError("Historical dataset is missing required columns.")
 
         # Normalize dates and prices before calculating model features.
         df["date"] = pd.to_datetime(df["date"], errors="coerce")
@@ -446,18 +592,13 @@ def get_gold_forecast():
         last_close = float(latest["close"].iloc[0])
         last_date = latest["date"].iloc[0]
 
-        forecast_date = (
-            last_date + pd.offsets.BDay(1)
-        ).strftime("%Y-%m-%d")
+        forecast_date = (last_date + pd.offsets.BDay(1)).strftime("%Y-%m-%d")
 
         last_high = float(latest["high"].iloc[0])
         last_low = float(latest["low"].iloc[0])
 
         # Load the three trained XGBoost models.
-        models = {
-            name: joblib.load(path)
-            for name, path in model_files.items()
-        }
+        models = {name: joblib.load(path) for name, path in model_files.items()}
 
         baseline_prices = {
             "high": last_high,
@@ -469,21 +610,15 @@ def get_gold_forecast():
 
         # Generate predictions for all three target metrics.
         for name, model in models.items():
-            predicted_return = float(
-                model.predict(X_latest)[0]
-            )
+            predicted_return = float(model.predict(X_latest)[0])
 
             if not math.isfinite(predicted_return):
-                raise ValueError(
-                    f"The {name} model returned an invalid prediction."
-                )
+                raise ValueError(f"The {name} model returned an invalid prediction.")
 
             predicted_price = last_close * (1 + predicted_return)
 
             if not math.isfinite(predicted_price):
-                raise ValueError(
-                    f"The {name} model produced an invalid price."
-                )
+                raise ValueError(f"The {name} model produced an invalid price.")
 
             baseline_price = baseline_prices[name]
 
@@ -512,25 +647,19 @@ def get_gold_forecast():
             "last_date": last_date.strftime("%Y-%m-%d"),
             "last_close": last_close,
             "forecasts": forecasts,
-            "warning": (
-                "Experimental model predictions. "
-                "Not financial advice."
-            ),
+            "warning": ("Experimental model predictions. Not financial advice."),
         }
 
     except HTTPException:
         raise
 
     except Exception:
-        logger.exception(
-            "Next-day gold forecast generation failed"
-        )
+        logger.exception("Next-day gold forecast generation failed")
 
         raise HTTPException(
             status_code=500,
             detail="Could not generate the gold forecast.",
         )
-
 
 
 # -------------------------------------------------------------------
@@ -549,12 +678,14 @@ def get_gold_7_day_forecast():
 # Retrieve actual historical prices, all saved forecasts, and the
 # latest available historical forecast for each target date.
 
+
 @app.get("/ml/forecasts/history")
 def get_forecast_history(db: Session = Depends(get_db)):
     try:
         # Retrieve actual historical prices.
-        price_rows = db.execute(
-            text("""
+        price_rows = (
+            db.execute(
+                text("""
                 SELECT
                     p.price_date,
                     p.open,
@@ -567,11 +698,15 @@ def get_forecast_history(db: Session = Depends(get_db)):
                     AND EXTRACT(ISODOW FROM p.price_date) BETWEEN 1 AND 5
                 ORDER BY p.price_date ASC
             """)
-        ).mappings().all()
+            )
+            .mappings()
+            .all()
+        )
 
         # Retrieve all saved forecasts.
-        forecast_rows = db.execute(
-            text("""
+        forecast_rows = (
+            db.execute(
+                text("""
                 SELECT
                     f.target_date,
                     f.horizon_days,
@@ -587,12 +722,16 @@ def get_forecast_history(db: Session = Depends(get_db)):
                 WHERE a.symbol = 'XAU'
                 ORDER BY f.generated_at ASC, f.target_date ASC
             """)
-        ).mappings().all()
+            )
+            .mappings()
+            .all()
+        )
 
         # Retrieve historical XGBoost close forecasts only.
         # Exclude weekends and forecasts targeting dates without actual prices.
-        historical_forecast_rows = db.execute(
-            text("""
+        historical_forecast_rows = (
+            db.execute(
+                text("""
                 SELECT DISTINCT ON (f.target_date)
                     f.target_date,
                     f.horizon_days,
@@ -626,7 +765,10 @@ def get_forecast_history(db: Session = Depends(get_db)):
                     f.target_date,
                     f.generated_at DESC
             """)
-        ).mappings().all()
+            )
+            .mappings()
+            .all()
+        )
 
         prices = [
             {
