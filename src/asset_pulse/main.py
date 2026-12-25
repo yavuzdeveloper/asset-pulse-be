@@ -675,8 +675,8 @@ def get_gold_7_day_forecast():
 # -------------------------------------------------------------------
 # Historical gold prices and saved forecasts
 # -------------------------------------------------------------------
-# Retrieve actual historical prices, all saved forecasts, and the
-# latest available historical forecast for each target date.
+# Retrieve actual historical prices, all saved forecasts, and all
+# saved historical XGBoost close forecasts.
 
 
 @app.get("/ml/forecasts/history")
@@ -686,18 +686,18 @@ def get_forecast_history(db: Session = Depends(get_db)):
         price_rows = (
             db.execute(
                 text("""
-                SELECT
-                    p.price_date,
-                    p.open,
-                    p.high,
-                    p.low,
-                    p.close
-                FROM price_history p
-                JOIN assets a ON a.id = p.asset_id
-                WHERE a.symbol = 'XAU'
-                    AND EXTRACT(ISODOW FROM p.price_date) BETWEEN 1 AND 5
-                ORDER BY p.price_date ASC
-            """)
+                    SELECT
+                        p.price_date,
+                        p.open,
+                        p.high,
+                        p.low,
+                        p.close
+                    FROM price_history p
+                    JOIN assets a ON a.id = p.asset_id
+                    WHERE a.symbol = 'XAU'
+                        AND EXTRACT(ISODOW FROM p.price_date) BETWEEN 1 AND 5
+                    ORDER BY p.price_date ASC
+                """)
             )
             .mappings()
             .all()
@@ -707,64 +707,59 @@ def get_forecast_history(db: Session = Depends(get_db)):
         forecast_rows = (
             db.execute(
                 text("""
-                SELECT
-                    f.target_date,
-                    f.horizon_days,
-                    f.target_metric,
-                    f.predicted_value,
-                    f.generated_at,
-                    mv.model_name,
-                    mv.version
-                FROM forecasts f
-                JOIN assets a ON a.id = f.asset_id
-                JOIN model_versions mv
-                    ON mv.id = f.model_version_id
-                WHERE a.symbol = 'XAU'
-                ORDER BY f.generated_at ASC, f.target_date ASC
-            """)
+                    SELECT
+                        f.target_date,
+                        f.horizon_days,
+                        f.target_metric,
+                        f.predicted_value,
+                        f.generated_at,
+                        mv.model_name,
+                        mv.version
+                    FROM forecasts f
+                    JOIN assets a ON a.id = f.asset_id
+                    JOIN model_versions mv
+                        ON mv.id = f.model_version_id
+                    WHERE a.symbol = 'XAU'
+                    ORDER BY f.generated_at ASC, f.target_date ASC
+                """)
             )
             .mappings()
             .all()
         )
 
-        # Retrieve historical XGBoost close forecasts only.
-        # Exclude weekends and forecasts targeting dates without actual prices.
+        # Retrieve ALL saved historical XGBoost close forecasts.
+        # Keep every saved record, including multiple forecasts
+        # for the same target date.
         historical_forecast_rows = (
             db.execute(
                 text("""
-                SELECT DISTINCT ON (f.target_date)
-                    f.target_date,
-                    f.horizon_days,
-                    f.target_metric,
-                    f.predicted_value,
-                    f.generated_at,
-                    p.close AS actual_close,
-                    mv.model_name,
-                    mv.version
-                FROM forecasts f
-                JOIN assets a
-                    ON a.id = f.asset_id
-                JOIN price_history p
-                    ON p.asset_id = f.asset_id
-                    AND p.price_date = f.target_date
-                JOIN model_versions mv
-                    ON mv.id = f.model_version_id
-                WHERE a.symbol = 'XAU'
-                    AND f.target_metric = 'close'
-                    AND mv.model_name LIKE 'XGBoost_close_d%'
-                    AND f.target_date <= (
-                        SELECT MAX(ph.price_date)
-                        FROM price_history ph
-                        WHERE ph.asset_id = f.asset_id
-                    )
-                    AND EXTRACT(ISODOW FROM f.target_date) BETWEEN 1 AND 5
-                    AND f.generated_at < (
-                        f.target_date::timestamp AT TIME ZONE 'UTC'
-                    )
-                ORDER BY
-                    f.target_date,
-                    f.generated_at DESC
-            """)
+                    SELECT
+                        f.target_date,
+                        f.horizon_days,
+                        f.target_metric,
+                        f.predicted_value,
+                        f.generated_at,
+                        p.close AS actual_close,
+                        mv.model_name,
+                        mv.version
+                    FROM forecasts f
+                    JOIN assets a
+                        ON a.id = f.asset_id
+                    LEFT JOIN price_history p
+                        ON p.asset_id = f.asset_id
+                        AND p.price_date = f.target_date
+                    JOIN model_versions mv
+                        ON mv.id = f.model_version_id
+                    WHERE a.symbol = 'XAU'
+                        AND f.target_metric = 'close'
+                        AND mv.model_name LIKE 'XGBoost_close_d%'
+                        AND f.target_date <= CURRENT_DATE
+                        AND EXTRACT(ISODOW FROM f.target_date) BETWEEN 1 AND 5
+                    ORDER BY
+                        f.target_date ASC,
+                        f.generated_at ASC,
+                        f.horizon_days ASC
+                """)
             )
             .mappings()
             .all()
@@ -800,7 +795,11 @@ def get_forecast_history(db: Session = Depends(get_db)):
                 "horizon_days": row["horizon_days"],
                 "target_metric": row["target_metric"],
                 "predicted_value": float(row["predicted_value"]),
-                "actual_close": float(row["actual_close"]),
+                "actual_close": (
+                    float(row["actual_close"])
+                    if row["actual_close"] is not None
+                    else None
+                ),
                 "generated_at": row["generated_at"].isoformat(),
                 "model_name": row["model_name"],
                 "model_version": row["version"],
