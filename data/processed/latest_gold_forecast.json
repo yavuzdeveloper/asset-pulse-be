@@ -3,8 +3,8 @@
   "currency": "USD",
   "unit": "troy_oz",
   "status": "experimental",
-  "last_date": "2026-12-24",
-  "last_close": 3638.28,
+  "last_date": "2026-12-25",
+  "last_close": 3639.67,
   "historical": [
     {
       "date": "2021-12-13",
@@ -5085,6 +5085,10 @@
     {
       "date": "2026-12-24",
       "close": 3638.28
+    },
+    {
+      "date": "2026-12-25",
+      "close": 3639.67
     }
   ],
   "forecasts": [
@@ -5092,119 +5096,140 @@
       "horizon": 1,
       "date": "2026-12-28",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3669.77
       },
       "random_forest": {
-        "close": 3654.37
+        "close": 3657.85
       },
       "xgboost": {
-        "high": 3660.18,
-        "low": 3612.25,
-        "close": 3642.7
+        "high": 3662.52,
+        "low": 3620.46,
+        "close": 3651.8
       }
     },
     {
       "horizon": 2,
       "date": "2026-12-29",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3691.43
       },
       "random_forest": {
-        "close": 3670.77
+        "close": 3676.1
       },
       "xgboost": {
-        "high": 3676.06,
-        "low": 3623.6,
-        "close": 3664.69
+        "high": 3683.45,
+        "low": 3633.04,
+        "close": 3670.9
       }
     },
     {
       "horizon": 3,
       "date": "2026-12-30",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3711.13
       },
       "random_forest": {
-        "close": 3682.68
+        "close": 3694.01
       },
       "xgboost": {
-        "high": 3694.5,
-        "low": 3648.18,
-        "close": 3685.16
+        "high": 3706.63,
+        "low": 3649.82,
+        "close": 3690.56
       }
     },
     {
       "horizon": 4,
       "date": "2026-12-31",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3732.27
       },
       "random_forest": {
-        "close": 3694.0
+        "close": 3704.41
       },
       "xgboost": {
-        "high": 3709.5,
-        "low": 3668.25,
-        "close": 3703.4
+        "high": 3716.77,
+        "low": 3670.99,
+        "close": 3702.99
       }
     },
     {
       "horizon": 5,
       "date": "2027-01-01",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3756.25
       },
       "random_forest": {
-        "close": 3703.99
+        "close": 3708.25
       },
       "xgboost": {
-        "high": 3731.2,
-        "low": 3678.69,
-        "close": 3716.4
+        "high": 3732.01,
+        "low": 3676.75,
+        "close": 3709.81
       }
     },
     {
       "horizon": 6,
       "date": "2027-01-04",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3783.69
       },
       "random_forest": {
-        "close": 3752.28
+        "close": 3743.86
       },
       "xgboost": {
-        "high": 3752.15,
-        "low": 3699.02,
-        "close": 3738.11
+        "high": 3737.61,
+        "low": 3684.56,
+        "close": 3724.93
       }
     },
     {
       "horizon": 7,
       "date": "2027-01-05",
       "naive": {
-        "high": 3638.28,
-        "low": 3638.28,
-        "close": 3638.28
+        "high": 3639.67,
+        "low": 3639.67,
+        "close": 3639.67
+      },
+      "tft": {
+        "close": 3814.87
       },
       "random_forest": {
-        "close": 3776.67
+        "close": 3779.01
       },
       "xgboost": {
-        "high": 3763.25,
-        "low": 3713.63,
-        "close": 3749.52
+        "high": 3760.41,
+        "low": 3710.52,
+        "close": 3754.13
       }
     }
   ],

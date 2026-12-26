@@ -13,6 +13,7 @@ from asset_pulse.data_fetcher import (
     import_gold_prices,
 )
 from asset_pulse.db.session import engine
+from asset_pulse.tft_inference import predict_tft
 
 
 ROOT_DIR = Path(__file__).resolve().parents[2]
@@ -239,6 +240,95 @@ def save_xgboost_forecasts(forecasts):
     print(f"{saved_count} forecast records saved.")
 
 
+
+def save_tft_forecasts(forecasts):
+    """Persist TFT close forecasts using the existing forecast schema."""
+    with engine.begin() as connection:
+        asset_id = connection.execute(
+            text("SELECT id FROM assets WHERE symbol = 'XAU'")
+        ).scalar_one_or_none()
+
+        if asset_id is None:
+            raise ValueError("XAU asset was not found in the database.")
+
+        model_version_id = connection.execute(
+            text("""
+                SELECT id
+                FROM model_versions
+                WHERE asset_id = :asset_id
+                  AND model_name = 'TFT_close'
+                  AND version = 'v1'
+            """),
+            {"asset_id": asset_id},
+        ).scalar_one_or_none()
+
+        if model_version_id is None:
+            model_version_id = connection.execute(
+                text("""
+                    INSERT INTO model_versions
+                        (asset_id, model_name, version)
+                    VALUES
+                        (:asset_id, 'TFT_close', 'v1')
+                    RETURNING id
+                """),
+                {"asset_id": asset_id},
+            ).scalar_one()
+
+        saved_count = 0
+
+        for day in forecasts:
+            tft_data = day.get("tft") or {}
+            predicted_value = tft_data.get("close")
+
+            if predicted_value is None:
+                continue
+
+            params = {
+                "asset_id": asset_id,
+                "model_version_id": model_version_id,
+                "target_date": day["date"],
+                "horizon_days": day["horizon"],
+                "predicted_value": float(predicted_value),
+            }
+
+            connection.execute(
+                text("""
+                    DELETE FROM forecasts
+                    WHERE asset_id = :asset_id
+                      AND model_version_id = :model_version_id
+                      AND target_date = :target_date
+                      AND horizon_days = :horizon_days
+                      AND target_metric = 'close'
+                """),
+                params,
+            )
+
+            connection.execute(
+                text("""
+                    INSERT INTO forecasts (
+                        asset_id,
+                        model_version_id,
+                        target_date,
+                        horizon_days,
+                        target_metric,
+                        predicted_value
+                    )
+                    VALUES (
+                        :asset_id,
+                        :model_version_id,
+                        :target_date,
+                        :horizon_days,
+                        'close',
+                        :predicted_value
+                    )
+                """),
+                params,
+            )
+
+            saved_count += 1
+
+    print(f"TFT forecasts saved: {saved_count}")
+
 def refresh_forecast():
     update_gold_history()
     import_gold_prices()
@@ -246,11 +336,17 @@ def refresh_forecast():
     df, latest_features, latest = prepare_latest_features()
 
     last_close = float(latest["close"])
+
     last_date = latest["date"]
 
     forecast_dates = get_next_trading_dates(
         last_date,
         FORECAST_DAYS,
+    )
+
+    tft_prices = predict_tft(
+        pd.read_csv(DATA_FILE),
+        forecast_dates,
     )
 
     # Reuse the existing snapshot when its data and forecast dates are current.
@@ -268,6 +364,10 @@ def refresh_forecast():
                 previous_snapshot.get("last_date")
                 == last_date.strftime("%Y-%m-%d")
                 and previous_dates == forecast_dates
+                and all(
+                    day.get("tft", {}).get("close") is not None
+                    for day in previous_snapshot.get("forecasts", [])
+                )
             ):
                 print("Forecast snapshot is already up to date.")
                 return previous_snapshot
@@ -285,6 +385,9 @@ def refresh_forecast():
                 "high": round(last_close, 2),
                 "low": round(last_close, 2),
                 "close": round(last_close, 2),
+            },
+            "tft": {
+                "close": round(float(tft_prices[horizon - 1]), 2),
             },
             "random_forest": predict_random_forest(
                 latest_features,
@@ -356,6 +459,7 @@ def refresh_forecast():
 
     # Save XGBoost predictions to the database.
     save_xgboost_forecasts(forecasts)
+    save_tft_forecasts(forecasts)
 
     # Save the complete forecast response for frontend requests.
     SNAPSHOT_FILE.parent.mkdir(
@@ -415,6 +519,11 @@ def _snapshot_is_current(result):
         return (
             len(actual_dates) == FORECAST_DAYS
             and actual_dates == expected_dates
+            and all(
+                isinstance(day.get("tft"), dict)
+                and day["tft"].get("close") is not None
+                for day in forecasts
+            )
         )
     except (KeyError, TypeError, ValueError):
         return False

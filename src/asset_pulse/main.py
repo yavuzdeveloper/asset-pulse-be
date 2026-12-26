@@ -752,7 +752,10 @@ def get_forecast_history(db: Session = Depends(get_db)):
                         ON mv.id = f.model_version_id
                     WHERE a.symbol = 'XAU'
                         AND f.target_metric = 'close'
-                        AND mv.model_name LIKE 'XGBoost_close_d%'
+                        AND (
+                            mv.model_name LIKE 'XGBoost_close_d%'
+                            OR mv.model_name = 'TFT_close'
+                        )
                         AND f.target_date <= CURRENT_DATE
                         AND EXTRACT(ISODOW FROM f.target_date) BETWEEN 1 AND 5
                     ORDER BY
