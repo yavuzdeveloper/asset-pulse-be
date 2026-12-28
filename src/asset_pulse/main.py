@@ -420,20 +420,29 @@ async def get_metals_spot():
                     return_exceptions=True,
                 )
 
-
 # -------------------------------------------------------------------
-# Historical gold prices
+# Historical metal prices
 # -------------------------------------------------------------------
 # Read historical OHLC data from the raw CSV dataset.
+# Supports gold (XAU) and silver (XAG).
 # Validate the file structure before processing its records.
-@app.get("/metals/gold/history")
-def get_gold_history():
-    csv_file = get_gold_data_path()
+def get_metal_history(symbol: str):
+    symbol = symbol.upper()
+
+    if symbol == "XAU":
+        csv_file = get_gold_data_path()
+    elif symbol == "XAG":
+        csv_file = get_project_root() / "data" / "raw" / "silver_daily.csv"
+    else:
+        raise HTTPException(
+            status_code=404,
+            detail="Unsupported metal symbol.",
+        )
 
     if not csv_file.exists():
         raise HTTPException(
             status_code=404,
-            detail="Gold historical data not found.",
+            detail="Historical metal data not found.",
         )
 
     required_columns = {"date", "close", "high", "low"}
@@ -446,7 +455,10 @@ def get_gold_history():
             if not reader.fieldnames or not required_columns.issubset(
                 reader.fieldnames
             ):
-                logger.error("Gold historical CSV has an invalid structure")
+                logger.error(
+                    "%s historical CSV has an invalid structure",
+                    symbol,
+                )
 
                 raise HTTPException(
                     status_code=500,
@@ -477,11 +489,11 @@ def get_gold_history():
         if not prices:
             raise HTTPException(
                 status_code=404,
-                detail="Gold historical data is empty.",
+                detail="Historical price data is empty.",
             )
 
         return {
-            "symbol": "XAU",
+            "symbol": symbol,
             "currency": "USD",
             "unit": "troy_oz",
             "prices": prices,
@@ -491,12 +503,28 @@ def get_gold_history():
         raise
 
     except (OSError, csv.Error, ValueError, TypeError, KeyError):
-        logger.exception("Failed to read gold historical data")
+        logger.exception(
+            "Failed to read %s historical data",
+            symbol,
+        )
 
         raise HTTPException(
             status_code=500,
             detail="Could not process historical price data.",
         )
+
+
+# Keep the static gold route before the dynamic route.
+@app.get("/metals/gold/history", include_in_schema=False)
+def get_gold_history():
+    return get_metal_history("XAU")
+
+
+@app.get("/metals/{symbol}/history")
+def get_metal_history_endpoint(symbol: str):
+    return get_metal_history(symbol)
+
+
 
 
 # -------------------------------------------------------------------
